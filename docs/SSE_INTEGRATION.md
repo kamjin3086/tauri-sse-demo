@@ -46,24 +46,26 @@ pnpm add @tauri-apps/api
 ### 2.1 Shared State & Globals
 ```rust
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, Method};
 use std::sync::Mutex;
-use tauri::{AppHandle, State};
 use tokio::sync::broadcast;
+use tauri::{AppHandle, State};
+use serde_json::Value;
+use std::collections::HashMap;
 use lazy_static::lazy_static;
 
 // (Optional) keep a child-process handle for a local test server
 lazy_static! {
-    static ref SERVER_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+    pub static ref SERVER_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 }
 
-// Share the shutdown sender between commands
-struct AppState {
-    sse_shutdown_sender: Mutex<Option<broadcast::Sender<()>>>,
+// Shared across `start_sse` / `stop_sse` so we can gracefully close the stream
+pub struct AppState {
+    pub sse_shutdown_sender: Mutex<Option<broadcast::Sender<()>>>,
 }
 
 impl AppState {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { sse_shutdown_sender: Mutex::new(None) }
     }
 }
@@ -71,59 +73,68 @@ impl AppState {
 
 ### 2.2 `start_sse` Command
 ```rust
+/// Start an SSE connection with optional HTTP method / headers / JSON body.
 #[tauri::command]
-async fn start_sse(app: AppHandle, state: State<'_, AppState>, url: String) -> Result<(), String> {
-    // Broadcast channel to allow clean shutdown
+pub async fn start_sse(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    method: Option<String>,             // e.g. "POST"
+    headers: Option<HashMap<String,String>>, // {"Authorization": "Bearer xxx"}
+    body: Option<Value>,               // any JSON value accepted by reqwest
+) -> Result<(), String> {
+    // disconnect existing stream if present
+    if let Some(tx) = state.sse_shutdown_sender.lock().unwrap().take() { let _ = tx.send(()); }
+
+    // create new shutdown channel
     let (shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
     *state.sse_shutdown_sender.lock().unwrap() = Some(shutdown_tx);
 
     let client = Client::new();
 
-    // Run in background to avoid blocking the UI thread
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         app.emit("sse-status", "Connecting...").ok();
-        let res = match client.get(&url).header("Accept", "text/event-stream").send().await {
+
+        // Build request dynamically
+        let mut req = match method.unwrap_or_else(|| "GET".to_string()).to_uppercase().as_str() {
+            "POST" => client.post(&url),
+            "PUT"  => client.request(Method::PUT,&url),
+            _       => client.get(&url),
+        };
+        req = req.header("Accept","text/event-stream");
+        if let Some(h) = &headers { for (k,v) in h { req = req.header(k,v); } }
+        if let Some(b) = &body    { req = req.json(b); }
+
+        let res = match req.send().await {
             Ok(r) => r,
-            Err(e) => {
-                app.emit("sse-error", e.to_string()).ok();
-                return;
-            }
+            Err(e) => { app.emit("sse-error", e.to_string()).ok(); return; }
         };
         if !res.status().is_success() {
             app.emit("sse-error", format!("Request failed: {}", res.status())).ok();
             return;
         }
-        app.emit("sse-status", "Connected. Listening for events...").ok();
+        app.emit("sse-status","Connected. Listening for events...").ok();
 
         let mut stream = res.bytes_stream();
         loop {
             tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    app.emit("sse-status", "Connection closed by user.").ok();
-                    break;
-                },
+                _ = shutdown_rx.recv() => { app.emit("sse-status","Connection closed by user.").ok(); break; },
                 Some(item) = stream.next() => {
                     match item {
                         Ok(bytes) => {
                             let chunk = String::from_utf8_lossy(&bytes);
                             for line in chunk.lines() {
-                                if let Some(data) = line.strip_prefix("data:") {
-                                    let data = data.trim();
-                                    if !data.is_empty() {
-                                        app.emit("sse-event", data.to_string()).ok();
-                                    }
-                                }
+                                let payload = line.strip_prefix("data:").unwrap_or(line).trim();
+                                if !payload.is_empty() { app.emit("sse-event", payload.to_string()).ok(); }
                             }
                         },
-                        Err(e) => {
-                            app.emit("sse-error", e.to_string()).ok();
-                            break;
-                        }
+                        Err(e) => { app.emit("sse-error", e.to_string()).ok(); break; }
                     }
                 },
                 else => break,
             }
         }
+        app.emit("sse-status","Connection closed.").ok();
     });
 
     Ok(())
@@ -147,8 +158,8 @@ async fn stop_sse(state: State<'_, AppState>) -> Result<(), String> {
 ```rust
 pub fn run() {
     tauri::Builder::default()
-        .manage(AppState::new())
-        .invoke_handler(tauri::generate_handler![start_sse, stop_sse /* more commands */])
+        .manage(sse::AppState::new())
+        .invoke_handler(tauri::generate_handler![sse::start_sse, sse::stop_sse /* other cmds */])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -174,7 +185,12 @@ export default function SseDemo() {
 
   const start = useCallback(async () => {
     const url = 'http://localhost:4000/events'; // your SSE endpoint
-    await invoke('start_sse', { url });
+    await invoke('start_sse', {
+      url,
+      method: 'POST', // optional, default GET
+      headers: { Authorization: 'Bearer token' },
+      body: { stream: true } // optional JSON body
+    });
     setConnected(true);
   }, []);
 
